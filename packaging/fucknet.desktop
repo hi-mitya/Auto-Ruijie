@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=FuckNet
+Exec=/usr/bin/fucknet
+Icon=network-wired
+Categories=Network;
+Terminal=false

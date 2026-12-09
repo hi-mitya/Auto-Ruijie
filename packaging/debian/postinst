@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = configure ]; then
+    /usr/sbin/setcap cap_net_raw=ep /usr/lib/fucknet/mhcore
+fi

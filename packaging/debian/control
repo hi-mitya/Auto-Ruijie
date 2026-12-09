@@ -1,0 +1,9 @@
+Package: fucknet
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: FuckNet
+Depends: libc6 (>= 2.39), libgcc-s1, libpcap0.8t64, iproute2, network-manager, libcap2-bin, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libwayland-client0, fontconfig, fonts-noto-cjk, xdg-utils, xdg-desktop-portal, libnotify-bin
+Description: FuckNet desktop client for Ruijie campus networks
+ Graphical configuration and a separate EAPOL authentication daemon.

@@ -1,0 +1,51 @@
+[package]
+name = "mentohust"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[features]
+config-ui = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "mhcore"
+path = "src/bin/mhcore.rs"
+
+[[bin]]
+name = "mhconfig"
+path = "src/bin/mhconfig.rs"
+required-features = ["config-ui"]
+
+[dependencies]
+anyhow = "1"
+encoding_rs = "0.8"
+libloading = "0.8"
+md5 = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+rfd = { version = "0.15", optional = true }
+eframe = { version = "0.33", optional = true, default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ctrlc = { version = "3.5", features = ["termination"] }
+ksni = { version = "0.3", features = ["blocking"] }
+pelite = { version = "0.10", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[build-dependencies]
+embed-resource = "3.0"
+
