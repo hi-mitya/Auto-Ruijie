@@ -2,6 +2,9 @@
 
 FuckNet 是一个使用 Rust 编写的锐捷校园网认证客户端。图形配置界面和后台守护程序分开运行，支持多账号、有线网卡和 Wi-Fi 网卡选择、运行日志及认证试运行。
 
+<img width="993" height="741" alt="QQ_2026-12-09_12-19-57" src="https://github.com/user-attachments/assets/148bb2d4-8a92-4c42-86b6-620c4de10db1" />
+
+
 | 平台 | 发布文件 | 收发后端 |
 | --- | --- | --- |
 | Windows 10/11 x64 | `FuckNet-Windows-x64.zip` | Npcap |
