@@ -8,11 +8,11 @@ autobins = false
 config-ui = ["dep:eframe", "dep:rfd"]
 
 [[bin]]
-name = "mhcore"
+name = "core"
 path = "src/bin/mhcore.rs"
 
 [[bin]]
-name = "mhconfig"
+name = "fucknet"
 path = "src/bin/mhconfig.rs"
 required-features = ["config-ui"]
 

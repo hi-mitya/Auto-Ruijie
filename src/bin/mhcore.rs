@@ -54,7 +54,7 @@ fn run() -> Result<()> {
             }
             Some("--autostart") => autostart = true,
             Some("--help" | "-h") => {
-                println!("mhcore [--foreground] [--verbose] [--capture 文件.pcap] [--trial]");
+                println!("core [--foreground] [--verbose] [--capture 文件.pcap] [--trial]");
                 return Ok(());
             }
             _ => bail!("未知参数：{}", arg.to_string_lossy()),

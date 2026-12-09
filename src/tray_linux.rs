@@ -98,7 +98,7 @@ pub fn apply_or_start(folder: &Path, args: &[&OsStr]) -> Result<()> {
     } else if is_running(folder) {
         bail!("请先断开当前连接，再开始试运行");
     }
-    let mut command = Command::new(folder.join("mhcore"));
+    let mut command = Command::new(folder.join("core"));
     if args.is_empty() {
         command.arg("--apply");
     } else {
@@ -107,7 +107,7 @@ pub fn apply_or_start(folder: &Path, args: &[&OsStr]) -> Result<()> {
     let mut child = command
         .stdin(Stdio::null())
         .spawn()
-        .context("无法启动 mhcore")?;
+        .context("无法启动 core")?;
     if args.is_empty() {
         let deadline = Instant::now() + IPC_TIMEOUT;
         while Instant::now() < deadline {
@@ -167,6 +167,20 @@ impl Drop for SocketGuard {
 pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<()> {
     let Some(_lock) = lock()? else {
         if options.apply_existing && request(b'A')? {
+            return Ok(());
+        }
+        if show_startup_tip
+            && !options.apply_existing
+            && !options.trial
+            && options.capture.is_none()
+        {
+            let _ = Command::new("/usr/bin/notify-send")
+                .args([
+                    "--app-name=FuckNet",
+                    "FuckNet 已在运行",
+                    "后台不用再启动，打开 FuckNet 就能管理连接。",
+                ])
+                .status();
             return Ok(());
         }
         bail!("FuckNet 已在运行；请先断开现有连接");
@@ -348,7 +362,7 @@ impl ksni::Tray for LinuxTray {
 
 impl LinuxTray {
     fn open_config(&self, args: &[&str]) {
-        let exe = self.folder.join("mhconfig");
+        let exe = self.folder.join("fucknet");
         let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
         thread::spawn(move || {
             let _ = Command::new(exe).args(args).status();
@@ -368,7 +382,7 @@ pub fn probe(folder: &Path, interface: &str) -> Result<String> {
     if interface.is_empty() {
         bail!("请先选择网卡");
     }
-    let result = Command::new(folder.join("mhcore"))
+    let result = Command::new(folder.join("core"))
         .args(["--probe-interface", interface])
         .output()?;
     if !result.status.success() {

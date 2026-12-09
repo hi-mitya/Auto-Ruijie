@@ -5,11 +5,12 @@ use eframe::egui::{self, Color32, FontData, FontFamily, RichText, Vec2};
 #[cfg(windows)]
 use mentohust::engine;
 use mentohust::{
-    config::{Account, Config, Paths},
+    config::{Account, Config, LogLevel, Paths},
     platform::{self, Adapter},
     tray,
 };
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -28,7 +29,7 @@ const LINE: Color32 = Color32::from_rgb(211, 224, 217);
 const ERROR: Color32 = Color32::from_rgb(157, 42, 47);
 const GOLDEN_RATIO: f32 = 1.618_034;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     Accounts,
     Network,
@@ -46,11 +47,11 @@ struct App {
     edited_account: usize,
     reveal: bool,
     show_all_adapters: bool,
-    status: Option<(bool, String)>,
+    notices: HashMap<Page, (bool, String)>,
     npcap: String,
     #[cfg(windows)]
     npcap_installed: bool,
-    job: Option<(Receiver<Result<String>>, bool)>,
+    job: Option<(Receiver<Result<String>>, bool, Page)>,
     log: String,
     follow_log: bool,
     log_refresh: std::time::Instant,
@@ -134,7 +135,10 @@ impl App {
             ),
             config,
             saved_accounts,
-            status,
+            notices: status
+                .map(|notice| (Page::Accounts, notice))
+                .into_iter()
+                .collect(),
             adapters: vec![],
             page: Page::Accounts,
             edited_account,
@@ -152,7 +156,9 @@ impl App {
         #[cfg(windows)]
         if !app.npcap_installed {
             app.page = Page::Diagnostics;
-            app.status = Some((false, "还没装 Npcap。先在这里装好，再去登录校园网。".into()));
+            app.report(Err(anyhow::anyhow!(
+                "还没装 Npcap。先在这里装好，再去登录校园网。"
+            )));
         }
         app
     }
@@ -160,7 +166,7 @@ impl App {
     fn refresh(&mut self) {
         match platform::adapters() {
             Ok(adapters) => self.adapters = adapters,
-            Err(error) => self.status = Some((false, format!("{error:#}"))),
+            Err(error) => self.report(Err(error)),
         }
         #[cfg(windows)]
         let _ = self.refresh_npcap();
@@ -183,10 +189,17 @@ impl App {
     }
 
     fn report(&mut self, result: Result<String>) {
-        self.status = Some(match result {
-            Ok(message) => (true, message),
-            Err(error) => (false, format!("{error:#}")),
-        });
+        self.report_on(self.page, result);
+    }
+
+    fn report_on(&mut self, page: Page, result: Result<String>) {
+        self.notices.insert(
+            page,
+            match result {
+                Ok(message) => (true, message),
+                Err(error) => (false, format!("{error:#}")),
+            },
+        );
     }
 
     fn connect(&mut self) {
@@ -196,13 +209,15 @@ impl App {
         #[cfg(windows)]
         if self.config.enable && self.refresh_npcap().is_err() {
             self.page = Page::Diagnostics;
-            self.status = Some((false, "要连校园网，得先装好 Npcap。装完再回来试试。".into()));
+            self.report(Err(anyhow::anyhow!(
+                "要连校园网，得先装好 Npcap。装完再回来试试。"
+            )));
             return;
         }
         self.select_login_adapter();
         if self.config.enable && !self.has_configured_adapter() {
             self.page = Page::Network;
-            self.status = Some((false, "先选一下要用的有线网卡或 Wi-Fi。".into()));
+            self.report(Err(anyhow::anyhow!("先选一下要用的有线网卡或 Wi-Fi。")));
             return;
         }
         if self.edited_account < self.config.accounts.len() {
@@ -411,13 +426,17 @@ impl App {
         submitted
     }
 
-    fn status_label(&self, ui: &mut egui::Ui) {
-        if let Some((success, message)) = &self.status {
+    fn status_label(&mut self, ui: &mut egui::Ui) {
+        if let Some((success, message)) = self.notices.get(&self.page) {
+            let dismiss = ui.button("关闭提示").clicked();
             ui.label(
                 RichText::new(message)
                     .small()
                     .color(if *success { MUTED } else { ERROR }),
             );
+            if dismiss {
+                self.notices.remove(&self.page);
+            }
         }
     }
     fn has_configured_adapter(&self) -> bool {
@@ -516,6 +535,27 @@ impl App {
             ui.checkbox(&mut self.config.wifi_guard, "Wi-Fi 在线时暂停有线认证");
             ui.checkbox(&mut self.config.auto_connect, "登录后启动")
                 .on_hover_text("程序移动或 U 盘盘符变化后，需要重新保存配置。");
+            ui.horizontal(|ui| {
+                ui.label("运行日志");
+                let levels = [
+                    (LogLevel::Off, "关闭"),
+                    (LogLevel::Basic, "简要"),
+                    (LogLevel::Detailed, "详细"),
+                ];
+                let label = levels
+                    .iter()
+                    .find(|(level, _)| *level == self.config.log_level)
+                    .map_or("简要", |(_, label)| *label);
+                egui::ComboBox::from_id_salt("log_level")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (level, label) in levels {
+                            ui.selectable_value(&mut self.config.log_level, level, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("点击「保存并连接」应用；只改日志级别不会中断已建立的连接。");
+            });
         });
         card(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new("高级设置").size(18.0).strong()).show(
@@ -569,8 +609,8 @@ impl App {
         work: impl FnOnce() -> Result<String> + Send + 'static,
     ) {
         let (sender, receiver) = mpsc::channel();
-        self.job = Some((receiver, refresh));
-        self.status = Some((true, message.into()));
+        self.job = Some((receiver, refresh, self.page));
+        self.report(Ok(message.into()));
         std::thread::spawn(move || {
             let _ = sender.send(work());
         });
@@ -733,9 +773,16 @@ impl App {
                 self.reload_log();
             }
             if ui.button("打开文件").clicked() {
-                self.report(
-                    platform::launch(&self.paths.log, false, false).map(|()| "已打开日志。".into()),
-                );
+                self.report(open_log_file(&self.paths.log));
+            }
+            if ui
+                .button("清空日志")
+                .on_hover_text("清空当前日志和轮换备份，不影响连接")
+                .clicked()
+            {
+                let result = clear_log_files(&self.paths.log);
+                self.reload_log();
+                self.report(result);
             }
         });
         let height = ui.available_height().max(120.0);
@@ -778,7 +825,8 @@ impl eframe::App for App {
             }
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        if let Some((job, refresh)) = &self.job {
+        if let Some((job, refresh, page)) = &self.job {
+            let page = *page;
             match job.try_recv() {
                 Ok(result) => {
                     let refresh = *refresh;
@@ -786,14 +834,14 @@ impl eframe::App for App {
                     if refresh {
                         self.refresh();
                     }
-                    self.report(result);
+                    self.report_on(page, result);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(250))
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
-                    self.report(Err(anyhow::anyhow!("后台操作未完成")));
+                    self.report_on(page, Err(anyhow::anyhow!("后台操作未完成")));
                 }
             }
         }
@@ -972,16 +1020,83 @@ fn choice(ui: &mut egui::Ui, label: &str, value: &mut u8, choices: &[&str]) {
         });
     ui.end_row();
 }
+fn clear_log_files(path: &Path) -> Result<String> {
+    for file in [path.with_extension("previous.log"), path.to_owned()] {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&file)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("没能清空日志"),
+        }
+    }
+    Ok("日志已清空。".into())
+}
+
+fn open_log_file(path: &Path) -> Result<String> {
+    match path.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!("日志路径不是文件。"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("还没有日志文件。先连接一次校园网，再回来查看。");
+        }
+        Err(error) => return Err(error).context("没能读取日志文件"),
+    }
+    platform::launch(path, false, false).context("没能打开日志文件")?;
+    Ok("已打开日志。".into())
+}
+
 fn read_log(path: &Path) -> Result<String> {
+    const MAX_LINES: usize = 200;
+    const MAX_BYTES: u64 = 96 * 1024;
+
     if !path.is_file() {
         return Ok(String::new());
     }
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(96 * 1024)))?;
+    file.seek(SeekFrom::Start(len.saturating_sub(MAX_BYTES + 1)))?;
     let mut data = vec![];
-    file.take(96 * 1024).read_to_end(&mut data)?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
+    let complete_lines = if len > MAX_BYTES {
+        let Some(first_newline) = data.iter().position(|byte| *byte == b'\n') else {
+            return Ok("末尾日志行超过预览上限，请打开文件查看。".into());
+        };
+        &data[first_newline + 1..]
+    } else {
+        &data[..]
+    };
+    let body = complete_lines.strip_suffix(b"\n").unwrap_or(complete_lines);
+    let start = body
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(MAX_LINES - 1)
+        .map_or(0, |(index, _)| index + 1);
+    Ok(String::from_utf8_lossy(&complete_lines[start..]).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_at_most_two_hundred_lines_with_or_without_final_newline() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let file = folder.path().join("test.log");
+        let entries = (1..=220)
+            .map(|index| format!("第 {index} 行"))
+            .collect::<Vec<_>>();
+        for suffix in ["", "\n"] {
+            std::fs::write(&file, format!("{}{suffix}", entries.join("\n")))?;
+            let preview = read_log(&file)?;
+            assert!(preview.lines().eq(entries[20..].iter().map(String::as_str)));
+        }
+        Ok(())
+    }
 }
 
 fn main() {

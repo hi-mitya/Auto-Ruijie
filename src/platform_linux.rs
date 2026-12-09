@@ -156,7 +156,7 @@ pub fn autostart(_folder: &Path, enabled: bool) -> Result<()> {
     let path = config_home()?.join("autostart/fucknet.desktop");
     if enabled {
         fs::create_dir_all(path.parent().context("未找到自启目录")?)?;
-        let core = std::env::current_exe()?.with_file_name("mhcore");
+        let core = std::env::current_exe()?.with_file_name("core");
         let core = core.to_str().context("自启路径不是有效的 UTF-8")?;
         if core.contains(['\n', '\r']) {
             bail!("自启路径不能包含换行");

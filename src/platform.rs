@@ -231,7 +231,7 @@ pub fn autostart(folder: &Path, enabled: bool) -> Result<()> {
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const NAME: &str = "MentoHUST Portable";
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let exe = folder.join("mhcore.exe");
+    let exe = folder.join("core.exe");
     let mut command = OsString::from("\"");
     command.push(exe);
     command.push("\" --autostart");
@@ -349,7 +349,17 @@ pub fn npcap_version() -> Result<String> {
 }
 
 pub fn run_npcap_setup(path: &Path, args: &OsStr) -> Result<bool> {
-    shell_launch(path.as_os_str(), args, true, true)
+    match shell_launch(path.as_os_str(), args, true, true) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(ERROR_CANCELLED as i32) =>
+        {
+            bail!("已取消，没有运行安装或卸载程序。");
+        }
+        result => result,
+    }
 }
 
 pub fn launch(target: impl AsRef<OsStr>, elevate: bool, wait: bool) -> Result<()> {
@@ -376,11 +386,7 @@ fn shell_launch(target: &OsStr, args: &OsStr, elevate: bool, wait: bool) -> Resu
     };
     unsafe {
         if ShellExecuteExW(&mut info) == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-                bail!("已取消，没有运行安装或卸载程序。");
-            }
-            return Err(error.into());
+            return Err(io::Error::last_os_error().into());
         }
         if wait {
             if info.hProcess.is_null() {

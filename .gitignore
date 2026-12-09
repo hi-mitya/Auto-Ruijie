@@ -1,6 +1,7 @@
 /target/
 /dist/
 /mhconfig.json
+/fucknet.json
 *.log
 *.pcap
 *.pcapng

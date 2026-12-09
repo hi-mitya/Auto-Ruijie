@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Paths},
+    config::{Config, LogLevel, Paths},
     engine::{self, Action, Options, Status},
     platform::wide,
 };
@@ -72,11 +72,11 @@ pub fn apply_or_start(folder: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
             bail!("守护程序未接受配置（可能正在退出），当前连接保持不变");
         }
     } else {
-        let mut process = Command::new(folder.join("mhcore.exe"));
+        let mut process = Command::new(folder.join("core.exe"));
         if args.is_empty() {
             process.arg("--apply");
         }
-        process.args(args).spawn().context("无法启动 mhcore.exe")?;
+        process.args(args).spawn().context("无法启动 core.exe")?;
     }
     Ok(())
 }
@@ -241,10 +241,12 @@ impl Tray {
                 };
                 let message = format!("无法注册 FuckNet 通知区图标（Win32 {code}）。{hint}");
                 use std::io::Write;
-                if let Ok(mut log) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.paths.log)
+                if Config::load(&self.paths.config)
+                    .is_ok_and(|config| config.log_level != LogLevel::Off)
+                    && let Ok(mut log) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.paths.log)
                 {
                     let _ = writeln!(log, "{message}");
                 }
@@ -289,10 +291,10 @@ impl Tray {
                     let _ = self.actions.send(Action::Reconnect);
                 }
                 CONFIG => {
-                    let _ = Command::new(self.paths.folder.join("mhconfig.exe")).spawn();
+                    let _ = Command::new(self.paths.folder.join("FuckNet.exe")).spawn();
                 }
                 LOG => {
-                    if let Err(error) = Command::new(self.paths.folder.join("mhconfig.exe"))
+                    if let Err(error) = Command::new(self.paths.folder.join("FuckNet.exe"))
                         .arg("--logs")
                         .spawn()
                     {
@@ -318,6 +320,18 @@ pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<(
     if existing {
         if options.trial || options.foreground || options.capture.is_some() {
             bail!("FuckNet 已在运行；请先从托盘退出");
+        }
+        if show_startup_tip && !options.apply_existing {
+            unsafe {
+                MessageBoxW(
+                    null_mut(),
+                    wide("后台已经在运行，不用再启动。打开 FuckNet 或右键托盘图标即可管理连接。")
+                        .as_ptr(),
+                    wide("FuckNet 已在运行").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return Ok(());
         }
         if is_running(&paths.folder) {
             return if options.apply_existing {

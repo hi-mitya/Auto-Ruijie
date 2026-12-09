@@ -1,7 +1,7 @@
 param(
     [string]$NpcapInstaller,
     [string]$RuijieClient,
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist/FuckNet Portable'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist/FuckNet Windows x64'),
     [string]$TargetDirectory = (Join-Path $PSScriptRoot 'target')
 )
 
@@ -20,9 +20,8 @@ try {
 }
 
 New-Item -ItemType Directory -Force $output | Out-Null
-foreach ($program in 'mhcore.exe', 'mhconfig.exe') {
-    Copy-Item -LiteralPath (Join-Path $release $program) -Destination $output
-}
+Copy-Item -LiteralPath (Join-Path $release 'core.exe') -Destination $output
+Copy-Item -LiteralPath (Join-Path $release 'fucknet.exe') -Destination (Join-Path $output 'FuckNet.exe')
 
 if ($RuijieClient) {
     Copy-Item -LiteralPath $RuijieClient -Destination (Join-Path $output '8021x.exe')

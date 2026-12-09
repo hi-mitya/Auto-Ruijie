@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Paths},
+    config::{Config, LogLevel, Paths},
     pcap::Pcap,
     platform::{self, Adapter},
     protocol::{self, Frames},
@@ -52,7 +52,9 @@ pub struct Options {
 }
 
 struct Output {
-    log: File,
+    log: Option<File>,
+    log_path: PathBuf,
+    log_level: LogLevel,
     capture: Option<File>,
     status: Status,
     verbose: bool,
@@ -61,13 +63,6 @@ struct Output {
 
 impl Output {
     fn open(paths: &Paths, options: &Options, status: Status) -> Result<Self> {
-        if fs::metadata(&paths.log).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
-            let _ = fs::rename(&paths.log, paths.log.with_extension("previous.log"));
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&paths.log)?;
         let capture = options
             .capture
             .as_ref()
@@ -85,7 +80,9 @@ impl Output {
             })
             .transpose()?;
         Ok(Self {
-            log,
+            log: None,
+            log_path: paths.log.clone(),
+            log_level: LogLevel::Off,
             capture,
             status,
             verbose: options.verbose,
@@ -93,12 +90,46 @@ impl Output {
         })
     }
 
+    fn set_log_level(&mut self, level: LogLevel) {
+        if self.log_level == level {
+            return;
+        }
+        self.log_level = level;
+        if level == LogLevel::Off {
+            self.log = None;
+        } else if self.log.is_none() {
+            if fs::metadata(&self.log_path).is_ok_and(|meta| meta.len() > 2 * 1024 * 1024) {
+                let _ = fs::rename(&self.log_path, self.log_path.with_extension("previous.log"));
+            }
+            match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+            {
+                Ok(file) => self.log = Some(file),
+                Err(error) if self.foreground => eprintln!("无法打开日志：{error}"),
+                Err(_) => {}
+            }
+        }
+    }
+
     fn log(&mut self, message: &str) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let _ = writeln!(self.log, "[{}] {message}", now.as_secs());
+        if let Some(log) = &mut self.log {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let _ = writeln!(log, "[{}] {message}", now.as_secs());
+        }
         if self.foreground {
+            eprintln!("{message}");
+        }
+    }
+
+    fn detail(&mut self, message: std::fmt::Arguments<'_>) {
+        if self.log_level == LogLevel::Detailed || (self.verbose && self.log_level != LogLevel::Off)
+        {
+            self.log(&message.to_string());
+        } else if self.foreground && self.verbose {
             eprintln!("{message}");
         }
     }
@@ -111,17 +142,17 @@ impl Output {
     }
 
     fn packet(&mut self, send: bool, packet: &[u8]) -> Result<()> {
-        if self.verbose {
-            let bytes = packet
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.log(&format!(
-                "{} {} 字节：{bytes}",
+        if self.log_level == LogLevel::Detailed || self.verbose {
+            let eap_id = packet.get(19).filter(|_| packet.get(15) == Some(&0));
+            self.detail(format_args!(
+                "{} {} 字节；{}",
                 if send { "TX" } else { "RX" },
-                packet.len()
+                packet.len(),
+                auth_step(packet)
             ));
+            if let Some(id) = eap_id {
+                self.detail(format_args!("EAP 标识符：{id}"));
+            }
         }
         if let Some(file) = &mut self.capture {
             let now = SystemTime::now()
@@ -141,6 +172,21 @@ impl Output {
     }
 }
 
+fn auth_step(packet: &[u8]) -> &'static str {
+    match (packet.get(15), packet.get(18), packet.get(22)) {
+        (Some(1), _, _) => "EAPOL-Start（寻找服务器）",
+        (Some(2), _, _) => "EAPOL-Logoff（退出）",
+        (Some(5 | 0xbf), _, _) => "心跳",
+        (Some(0), Some(1), Some(1)) => "EAP Identity 请求",
+        (Some(0), Some(2), Some(1)) => "EAP Identity 回复",
+        (Some(0), Some(1), Some(4)) => "EAP-MD5 挑战（内容已隐藏）",
+        (Some(0), Some(2), Some(4)) => "EAP-MD5 回复（内容已隐藏）",
+        (Some(0), Some(3), _) => "EAP 认证通过",
+        (Some(0), Some(4), _) => "EAP 认证被拒绝",
+        _ => "其他认证帧",
+    }
+}
+
 pub fn run(
     paths: &Paths,
     options: &Options,
@@ -157,12 +203,13 @@ pub fn run(
                 Action::Reconnect => {}
             }
         }
+        output.set_log_level(config.as_ref().map_or(LogLevel::Basic, |cfg| cfg.log_level));
         let result = match &config {
             Ok(cfg) if !cfg.enable => {
                 output.state("认证已禁用");
                 Ok(None)
             }
-            Ok(cfg) => match Session::open(cfg, &paths.folder) {
+            Ok(cfg) => match Session::open(cfg, &paths.folder, &mut output) {
                 Ok(mut session) => {
                     let result = session.run(&actions, &mut output, options.trial);
                     session.logoff(&mut output);
@@ -212,6 +259,59 @@ enum State {
     Stopped,
 }
 
+impl State {
+    fn accepts_failure(self, sends: u8) -> bool {
+        match self {
+            Self::Echo | Self::WaitEcho => true,
+            Self::Identity | Self::Challenge => sends > 0,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detailed_log_records_steps_without_packet_payload() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let paths = Paths {
+            folder: folder.path().into(),
+            config: folder.path().join("settings.json"),
+            log: folder.path().join("run.log"),
+        };
+        let status = Status::default();
+        let mut output = Output::open(&paths, &Options::default(), status.clone())?;
+        output.state("仍更新状态");
+        assert_eq!(*status.lock().unwrap(), "仍更新状态");
+        assert!(!paths.log.exists());
+        output.set_log_level(LogLevel::Detailed);
+        let mut packet = vec![0; 23];
+        packet[18] = 2;
+        packet[22] = 4;
+        packet.extend_from_slice(b"credential_canary");
+        output.packet(true, &packet)?;
+        output.set_log_level(LogLevel::Off);
+        let log = fs::read_to_string(&paths.log)?;
+        assert!(log.contains("EAP-MD5 回复"));
+        assert!(!log.contains("credential_canary"));
+        output.state("不写入磁盘");
+        assert_eq!(fs::read_to_string(&paths.log)?, log);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_failure_does_not_interrupt_a_new_handshake_before_its_reply() {
+        assert!(!State::Start.accepts_failure(1));
+        for state in [State::Identity, State::Challenge] {
+            assert!(!state.accepts_failure(0));
+            assert!(state.accepts_failure(1));
+        }
+        assert!(State::WaitEcho.accepts_failure(0));
+    }
+}
+
 struct Session<'a> {
     cfg: &'a Config,
     pcap: Pcap,
@@ -235,7 +335,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn open(cfg: &'a Config, folder: &Path) -> Result<Self> {
+    fn open(cfg: &'a Config, folder: &Path, output: &mut Output) -> Result<Self> {
         cfg.validate(true)?;
         let path = platform::client_path(folder, &cfg.client_exe);
         let version = match cfg.version.trim() {
@@ -256,6 +356,15 @@ impl<'a> Session<'a> {
         };
         let adapters = platform::adapters()?;
         let adapter = select(cfg, &adapters)?;
+        output.detail(format_args!(
+            "账号={:?}；网卡={:?}；MAC={:02x?}；IPv4={}；客户端版本={}.{:02}",
+            cfg.account()?.username,
+            adapter.name,
+            adapter.mac,
+            platform::ip_text(adapter.addresses[0]),
+            version.0,
+            version.1
+        ));
         let pcap = open_adapter(adapter)?;
         let frames = Frames {
             local: adapter.mac,
@@ -311,7 +420,7 @@ impl<'a> Session<'a> {
                     if matches!(self.state, State::Echo | State::WaitEcho)
                         && self.cfg.same_connection(&updated) =>
                 {
-                    // Only the saved account list or startup preferences changed.
+                    output.set_log_level(updated.log_level);
                 }
                 Ok(action) => return Ok(action),
                 Err(RecvTimeoutError::Disconnected) => return Ok(Action::Stop),
@@ -391,6 +500,7 @@ impl<'a> Session<'a> {
         self.reset();
         self.enter(State::Retry);
         self.deadline += Duration::from_secs(self.cfg.wait);
+        output.detail(format_args!("将在 {} 秒后重试", self.cfg.wait));
         output.state("等待重连");
     }
 
@@ -434,6 +544,7 @@ impl<'a> Session<'a> {
                 self.enter(State::Echo);
             }
             State::Start | State::Identity | State::Challenge if self.sends >= 3 => {
+                output.detail(format_args!("已发送 {} 次，等待服务器回复超时", self.sends));
                 self.retry(output);
                 return Ok(());
             }
@@ -506,9 +617,11 @@ impl<'a> Session<'a> {
                 if !self.locked {
                     self.frames.dest.copy_from_slice(&packet[6..12]);
                     self.locked = true;
+                    output.detail(format_args!("认证服务器 MAC={:02x?}", self.frames.dest));
                 }
                 if packet.get(23..32) == Some(b"User name") {
                     self.frames.mode = 2;
+                    output.detail(format_args!("服务器要求使用 CERNET 认证模式"));
                 }
                 self.request = packet.to_vec();
                 self.enter(State::Identity);
@@ -527,6 +640,7 @@ impl<'a> Session<'a> {
                 self.failures = 0;
                 if self.frames.mode != 2 {
                     self.key = protocol::echo_key(packet);
+                    output.detail(format_args!("已处理会话心跳密钥（密钥值不记录）"));
                 }
                 for message in protocol::server_messages(packet) {
                     output.log(&format!("服务端：{message}"));
@@ -542,7 +656,9 @@ impl<'a> Session<'a> {
                     output.state(ONLINE_WAITING);
                 }
             }
-            (4, _) if self.locked => {
+            // An Identity or Challenge request can arrive in the same read batch
+            // as a rejection from the previous session, before tick sends a reply.
+            (4, _) if self.locked && self.state.accepts_failure(self.sends) => {
                 for message in protocol::server_messages(packet) {
                     output.log(&format!("服务端：{message}"));
                 }

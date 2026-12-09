@@ -7,11 +7,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const CONFIG_NAME: &str = "fucknet.json";
+const LOG_NAME: &str = "core.log";
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Account {
     pub username: String,
     pub password: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Off,
+    #[default]
+    Basic,
+    Detailed,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +34,7 @@ pub struct Config {
     pub interface_id: String,
     pub enable: bool,
     pub auto_connect: bool,
+    pub log_level: LogLevel,
     pub ipaddr: String,
     pub gateway: String,
     pub mask: String,
@@ -47,6 +60,7 @@ impl Default for Config {
             interface_id: String::new(),
             enable: true,
             auto_connect: false,
+            log_level: LogLevel::default(),
             wifi_guard: true,
             ipaddr: "0.0.0.0".into(),
             gateway: "0.0.0.0".into(),
@@ -73,6 +87,7 @@ impl Config {
             connection.accounts = config.account().ok().cloned().into_iter().collect();
             connection.active = (!connection.accounts.is_empty()).then_some(0);
             connection.auto_connect = false;
+            connection.log_level = LogLevel::default();
             connection
         }
         connection_only(self) == connection_only(other)
@@ -165,7 +180,7 @@ impl Paths {
                 bail!("FUCKNET_HOME 必须是绝对路径");
             }
             path
-        } else if folder.join("mhconfig.json").is_file() {
+        } else if folder.join(CONFIG_NAME).is_file() {
             folder.clone()
         } else {
             crate::platform::config_home()?.join("fucknet")
@@ -179,8 +194,8 @@ impl Paths {
                 .create(&data)?;
         }
         Ok(Self {
-            config: data.join("mhconfig.json"),
-            log: data.join("mhcore.log"),
+            config: data.join(CONFIG_NAME),
+            log: data.join(LOG_NAME),
             folder,
         })
     }
@@ -202,6 +217,7 @@ mod tests {
         edited.accounts.insert(0, Account::default());
         edited.active = Some(1);
         edited.auto_connect = true;
+        edited.log_level = LogLevel::Off;
         assert!(running.same_connection(&edited));
         edited.accounts[1].password = "corrected".into();
         assert!(!running.same_connection(&edited));
@@ -211,7 +227,7 @@ mod tests {
     #[test]
     fn saves_and_loads_portable_accounts() -> Result<()> {
         let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let current = directory.path().join("mhconfig.json");
+        let current = directory.path().join(CONFIG_NAME);
         let mut cfg = Config::default();
         cfg.accounts.push(Account {
             username: "student".into(),

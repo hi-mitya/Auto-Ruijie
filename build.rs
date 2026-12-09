@@ -18,7 +18,7 @@ fn main() {
     let resource = out.join("fucknet.rc");
     let path = path.to_string_lossy().replace('\\', "/");
     fs::write(&resource, format!("101 ICON \"{path}\"\n")).unwrap();
-    embed_resource::compile_for(resource, ["mhcore", "mhconfig"], embed_resource::NONE)
+    embed_resource::compile_for(resource, ["core", "fucknet"], embed_resource::NONE)
         .manifest_required()
         .expect("embed the FuckNet application icons");
 }
