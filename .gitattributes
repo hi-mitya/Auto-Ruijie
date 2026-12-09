@@ -1,0 +1,3 @@
+# Force LF for Linux entry points even when the checkout is created on Windows.
+/build-linux.sh text eol=lf
+/packaging/** text eol=lf

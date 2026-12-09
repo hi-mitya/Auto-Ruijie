@@ -7,14 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Account {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub accounts: Vec<Account>,
@@ -67,10 +67,30 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        fn connection_only(config: &Config) -> Config {
+            let mut connection = config.clone();
+            connection.accounts = config.account().ok().cloned().into_iter().collect();
+            connection.active = (!connection.accounts.is_empty()).then_some(0);
+            connection.auto_connect = false;
+            connection
+        }
+        connection_only(self) == connection_only(other)
+    }
+
     pub fn account(&self) -> Result<&Account> {
         self.active
             .and_then(|i| self.accounts.get(i))
             .context("请先选择要连接的账号")
+    }
+
+    pub fn remove_account(&mut self, index: usize) {
+        self.accounts.remove(index);
+        self.active = self.active.and_then(|active| match active.cmp(&index) {
+            std::cmp::Ordering::Less => Some(active),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(active - 1),
+        });
     }
 
     pub fn validate(&self, connect: bool) -> Result<()> {
@@ -99,7 +119,7 @@ impl Config {
                 || account.username.len() > 255
                 || account.password.is_empty()
             {
-                bail!("请填写用户名及密码；用户名最多 255 字节");
+                bail!("请检查一下用户名和密码：两项都要填，用户名最多 255 字节。");
             }
             if self.interface_id.is_empty() {
                 bail!("请在本机选择网卡");
@@ -123,74 +143,6 @@ impl Config {
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
-    }
-
-    pub fn import(path: &Path) -> Result<(Self, String)> {
-        let content = fs::read_to_string(path)?;
-        let mut value: serde_json::Value = if content
-            .trim_start_matches('\u{feff}')
-            .trim_start()
-            .starts_with('{')
-        {
-            serde_json::from_str(content.trim_start_matches('\u{feff}'))?
-        } else {
-            let mut options = serde_json::Map::new();
-            for line in content.lines() {
-                let Some(("option", rest)) = line.trim().split_once(char::is_whitespace) else {
-                    continue;
-                };
-                let Some((key, raw)) = rest.trim_start().split_once(char::is_whitespace) else {
-                    continue;
-                };
-                let raw = raw.trim();
-                let value = raw.trim_matches('\'');
-                let parsed = match key {
-                    "enable" | "auto_connect" => serde_json::Value::Bool(value == "1"),
-                    "timeout" | "interval" | "wait" | "fail_number" | "multicast_address"
-                    | "dhcp_mode" => serde_json::Value::from(
-                        value
-                            .parse::<u64>()
-                            .with_context(|| format!("无效选项：{key}"))?,
-                    ),
-                    _ => serde_json::Value::from(value),
-                };
-                options.insert(key.into(), parsed);
-            }
-            if options.is_empty() {
-                bail!("未找到 OpenWrt 配置选项");
-            }
-            options.into()
-        };
-        let fields = value.as_object_mut().context("配置应为 JSON 对象")?;
-        let hint = fields
-            .get("interface_description")
-            .or_else(|| fields.get("interface"))
-            .and_then(|text| text.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        if !fields.contains_key("accounts") {
-            let username = fields
-                .remove("username")
-                .and_then(|x| x.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let password = fields
-                .remove("password")
-                .and_then(|x| x.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            if !username.is_empty() || !password.is_empty() {
-                fields.insert(
-                    "accounts".into(),
-                    serde_json::to_value(vec![Account { username, password }])?,
-                );
-                fields.insert("active".into(), 0.into());
-            }
-        }
-        fields.insert("auto_connect".into(), false.into());
-        let mut result: Self = serde_json::from_value(value)?;
-        if let Some(start) = result.interface_id.find('{') {
-            result.interface_id = result.interface_id[start..].to_owned();
-        }
-        Ok((result, hint))
     }
 }
 
@@ -239,18 +191,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imports_and_saves_portable_accounts() -> Result<()> {
+    fn account_book_changes_do_not_require_reauthentication() -> Result<()> {
+        let mut running = Config::default();
+        running.accounts.push(Account {
+            username: "student".into(),
+            password: "original".into(),
+        });
+        running.active = Some(0);
+        let mut edited = running.clone();
+        edited.accounts.insert(0, Account::default());
+        edited.active = Some(1);
+        edited.auto_connect = true;
+        assert!(running.same_connection(&edited));
+        edited.accounts[1].password = "corrected".into();
+        assert!(!running.same_connection(&edited));
+        Ok(())
+    }
+
+    #[test]
+    fn saves_and_loads_portable_accounts() -> Result<()> {
         let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let old = directory.path().join("old");
         let current = directory.path().join("mhconfig.json");
-        fs::write(
-            &old,
-            "config mentohust\n  option    username   'student'\n  option password 'a b'\n  option timeout '9'\n  option interface 'eth0'\n",
-        )?;
-        let (mut cfg, hint) = Config::import(&old)?;
-        assert_eq!(hint, "eth0");
-        assert_eq!(cfg.timeout, 9);
-        assert_eq!(cfg.account()?.password, "a b");
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            username: "student".into(),
+            password: "a b".into(),
+        });
+        cfg.active = Some(0);
         cfg.save(&current)?;
         cfg.accounts.push(Account {
             username: "other".into(),

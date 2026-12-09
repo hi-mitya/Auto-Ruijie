@@ -8,7 +8,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA},
+    Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_CANCELLED, ERROR_NO_DATA},
     NetworkManagement::{
         IpHelper::*,
         Ndis::{
@@ -282,44 +282,110 @@ pub fn installer(folder: &Path) -> Option<PathBuf> {
         })
 }
 
-pub fn uninstaller() -> Option<PathBuf> {
-    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
-    for name in ["NpcapInst", "Npcap", "Npcap OEM"] {
-        let path = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{name}");
-        if let Ok(entry) = key.open_subkey_with_flags(
-            path,
-            winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY,
-        ) && let Ok(value) = entry.get_value::<String, _>("UninstallString")
-        {
-            let value = value.trim();
-            if let Some(index) = value.to_ascii_lowercase().find(".exe") {
-                let path = PathBuf::from(value[..index + 4].trim_start_matches('"'));
+pub fn uninstaller() -> Option<(PathBuf, OsString)> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        for name in ["NpcapInst", "Npcap", "Npcap OEM"] {
+            let path = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{name}");
+            if let Ok(entry) = key.open_subkey_with_flags(path, KEY_READ | view)
+                && let Ok(value) = entry.get_value::<String, _>("UninstallString")
+                && let Some((path, args)) = uninstall_command(&value)
+            {
                 if path.is_absolute() && path.is_file() {
-                    return Some(path);
+                    return Some((path, args));
                 }
             }
         }
     }
-    let fallback = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Npcap/uninstall.exe");
-    fallback.is_file().then_some(fallback)
+    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| PathBuf::from(root).join("Npcap/uninstall.exe"))
+        .find(|path| path.is_file())
+        .map(|path| (path, OsString::new()))
+}
+
+fn uninstall_command(value: &str) -> Option<(PathBuf, OsString)> {
+    let value = value.trim();
+    let (path, args) = if let Some(quoted) = value.strip_prefix('"') {
+        quoted.split_once('"')?
+    } else {
+        let end = value.to_ascii_lowercase().find(".exe")? + 4;
+        value.split_at(end)
+    };
+    Some((PathBuf::from(path), OsString::from(args.trim_start())))
+}
+
+pub fn npcap_registered() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError},
+        System::Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+            SERVICE_QUERY_STATUS,
+        },
+    };
+    unsafe {
+        let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return uninstaller().is_some();
+        }
+        let service = OpenServiceW(manager, wide("npcap").as_ptr(), SERVICE_QUERY_STATUS);
+        let absent = service.is_null() && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+        CloseServiceHandle(manager);
+        if !service.is_null() {
+            CloseServiceHandle(service);
+        }
+        !absent
+    }
+}
+
+pub fn npcap_version() -> Result<String> {
+    let version = crate::pcap::version()?;
+    if !npcap_registered() {
+        bail!("找到了 Npcap 文件，但驱动没注册。请重新安装 Npcap。");
+    }
+    Ok(version)
+}
+
+pub fn run_npcap_setup(path: &Path, args: &OsStr) -> Result<bool> {
+    shell_launch(path.as_os_str(), args, true, true)
 }
 
 pub fn launch(target: impl AsRef<OsStr>, elevate: bool, wait: bool) -> Result<()> {
+    shell_launch(target.as_ref(), OsStr::new(""), elevate, wait).map(|_| ())
+}
+
+fn shell_launch(target: &OsStr, args: &OsStr, elevate: bool, wait: bool) -> Result<bool> {
+    let directory = Path::new(target)
+        .parent()
+        .filter(|path| path.is_absolute())
+        .map(wide);
     let target = wide(target);
+    let args = wide(args);
     let verb = wide(if elevate { "runas" } else { "open" });
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | if wait { SEE_MASK_NOCLOSEPROCESS } else { 0 },
         lpVerb: verb.as_ptr(),
         lpFile: target.as_ptr(),
+        lpParameters: args.as_ptr(),
+        lpDirectory: directory.as_ref().map_or(null(), |path| path.as_ptr()),
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
     unsafe {
         if ShellExecuteExW(&mut info) == 0 {
-            return Err(io::Error::last_os_error().into());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                bail!("已取消，没有运行安装或卸载程序。");
+            }
+            return Err(error.into());
         }
-        if wait && !info.hProcess.is_null() {
+        if wait {
+            if info.hProcess.is_null() {
+                bail!("Windows 没返回安装程序的进程，无法确认操作结果。");
+            }
             let waited = WaitForSingleObject(info.hProcess, INFINITE);
             let mut status = 0;
             let queried = GetExitCodeProcess(info.hProcess, &mut status);
@@ -328,12 +394,13 @@ pub fn launch(target: impl AsRef<OsStr>, elevate: bool, wait: bool) -> Result<()
             if waited != 0 || queried == 0 {
                 return Err(error.into());
             }
-            if !matches!(status, 0 | 3010) {
-                bail!("安装程序退出码：{status}");
+            if !matches!(status, 0 | 1641 | 3010) {
+                bail!("安装或卸载没完成（退出码 {status}）。");
             }
+            return Ok(status != 0);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn system_dir() -> PathBuf {

@@ -20,6 +20,22 @@ use std::{
 
 pub type Status = Arc<Mutex<String>>;
 
+const ONLINE: &str = "已连接";
+const ONLINE_WAITING: &str = "已连接，等待服务端心跳";
+const REJECTED: &str = "校园网没通过认证。检查一下账号和密码，再点「保存并连接」。";
+const CONNECTION_ERROR: &str = "连接错误：";
+
+pub(crate) fn connection_notice(status: &str) -> Option<(&'static str, &'static str)> {
+    match status {
+        ONLINE | ONLINE_WAITING => Some(("校园网连上了", "现在可以上网了。")),
+        REJECTED => Some(("这次没连上", REJECTED)),
+        status if status.starts_with(CONNECTION_ERROR) => {
+            Some(("校园网没连上", "到「运行日志」看看具体原因，再试一次。"))
+        }
+        _ => None,
+    }
+}
+
 pub enum Action {
     Apply(Box<Config>),
     Reconnect,
@@ -161,7 +177,7 @@ pub fn run(
             Ok(Some(action)) => action,
             other => {
                 if let Err(error) = other {
-                    output.state(&format!("连接错误：{error:#}"));
+                    output.state(&format!("{CONNECTION_ERROR}{error:#}"));
                     if options.trial {
                         return Err(error);
                     }
@@ -286,11 +302,17 @@ impl<'a> Session<'a> {
         loop {
             if self.state == State::Stopped {
                 if trial {
-                    bail!("试运行未通过认证：已达到失败上限");
+                    bail!("{REJECTED}");
                 }
                 return Ok(actions.recv().unwrap_or(Action::Stop));
             }
             match actions.recv_timeout(Duration::from_millis(40)) {
+                Ok(Action::Apply(updated))
+                    if matches!(self.state, State::Echo | State::WaitEcho)
+                        && self.cfg.same_connection(&updated) =>
+                {
+                    // Only the saved account list or startup preferences changed.
+                }
                 Ok(action) => return Ok(action),
                 Err(RecvTimeoutError::Disconnected) => return Ok(Action::Stop),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -439,7 +461,7 @@ impl<'a> Session<'a> {
             State::Echo => {
                 let packet = self.frames.echo(self.key, self.sequence);
                 self.sequence = self.sequence.wrapping_add(1);
-                (packet, "已连接", self.cfg.interval)
+                (packet, ONLINE, self.cfg.interval)
             }
             _ => return Ok(()),
         };
@@ -517,7 +539,7 @@ impl<'a> Session<'a> {
                     State::Echo
                 });
                 if self.state == State::WaitEcho {
-                    output.state("已连接，等待服务端心跳");
+                    output.state(ONLINE_WAITING);
                 }
             }
             (4, _) if self.locked => {
@@ -529,10 +551,12 @@ impl<'a> Session<'a> {
                 } else {
                     self.failures = self.failures.saturating_add(1);
                     output.log(&format!("认证失败，第 {} 次", self.failures));
-                    if self.cfg.fail_number != 0 && self.failures >= self.cfg.fail_number {
+                    if self.state == State::Challenge
+                        || (self.cfg.fail_number != 0 && self.failures >= self.cfg.fail_number)
+                    {
                         self.logoff(output);
                         self.enter(State::Stopped);
-                        output.state("达到认证失败上限");
+                        output.state(REJECTED);
                     } else {
                         self.retry(output);
                     }

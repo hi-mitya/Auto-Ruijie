@@ -130,20 +130,12 @@ pub fn apply_or_start(folder: &Path, args: &[&OsStr]) -> Result<()> {
     Ok(())
 }
 
-fn notify(body: &str) {
+fn notify(title: &'static str, body: &str) {
     let message = body.to_owned();
     thread::spawn(move || {
         let _ = Command::new("/usr/bin/notify-send")
-            .args(["--app-name=FuckNet", "FuckNet", &message])
+            .args(["--app-name=FuckNet", title, &message])
             .status();
-    });
-}
-
-fn notify_apply(enabled: bool) {
-    notify(if enabled {
-        "已保存并提交连接请求。请在运行日志查看认证状态。"
-    } else {
-        "已保存；认证未启用。"
     });
 }
 
@@ -213,14 +205,26 @@ pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<(
             }
         });
     }
-    if options.apply_existing {
-        notify_apply(Config::load(&config_path)?.enable);
-    } else if show_startup_tip && !trial {
-        notify("守护程序已启动。可在配置窗口断开或查看日志。");
+    if show_startup_tip && !trial && !options.apply_existing {
+        notify("FuckNet 已启动", "可以在托盘或诊断工具里查看连接状态。");
     }
-    let worker = thread::spawn(move || engine::run(&paths, &options, receiver, status));
+    let worker_status = status.clone();
+    let worker = thread::spawn(move || engine::run(&paths, &options, receiver, worker_status));
     let service = (|| -> Result<()> {
+        let mut last_notice = None;
         while !worker.is_finished() && !stop_requested.load(Ordering::Relaxed) {
+            if !trial {
+                let notice = status
+                    .lock()
+                    .ok()
+                    .and_then(|status| engine::connection_notice(&status));
+                if notice != last_notice {
+                    last_notice = notice;
+                    if let Some((title, message)) = notice {
+                        notify(title, message);
+                    }
+                }
+            }
             let (mut client, _) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -245,14 +249,8 @@ pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<(
                     stop_requested.store(true, Ordering::Relaxed);
                     true
                 }
-                b'A' if !trial => Config::load(&config_path).is_ok_and(|config| {
-                    let enabled = config.enable;
-                    if send.send(Action::Apply(Box::new(config))).is_err() {
-                        return false;
-                    }
-                    notify_apply(enabled);
-                    true
-                }),
+                b'A' if !trial => Config::load(&config_path)
+                    .is_ok_and(|config| send.send(Action::Apply(Box::new(config))).is_ok()),
                 _ => false,
             };
             let _ = client.write_all(&[u8::from(accepted)]);

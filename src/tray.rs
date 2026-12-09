@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     System::{
         Console::{ATTACH_PARENT_PROCESS, AttachConsole, SetConsoleCtrlHandler},
         LibraryLoader::GetModuleHandleW,
-        Threading::CreateMutexW,
+        Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
     UI::{
         Shell::{
@@ -40,7 +40,6 @@ use windows_sys::Win32::{
 const TRAY: u32 = WM_APP + 1;
 const APPLY: u32 = WM_APP + 2;
 const DONE: u32 = WM_APP + 3;
-const CONNECTION_NOTICE: u32 = WM_APP + 4;
 const MENU_STATUS: usize = 10;
 const RECONNECT: usize = 11;
 const CONFIG: usize = 12;
@@ -82,15 +81,27 @@ pub fn apply_or_start(folder: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
     Ok(())
 }
 
-fn connection_notice(enabled: bool) -> (&'static str, &'static str) {
-    if enabled {
-        (
-            "FuckNet · 正在连接",
-            "已保存配置并提交连接请求。可在托盘查看认证状态。",
-        )
-    } else {
-        ("FuckNet · 配置已保存", "认证未启用，未发起连接。")
+pub fn stop_for_driver_change(folder: &Path) -> Result<()> {
+    let window = unsafe { FindWindowW(class_name(folder).as_ptr(), null()) };
+    if window.is_null() {
+        return Ok(());
     }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return Err(io::Error::last_os_error()).context("没能打开后台进程");
+        }
+        let _process = Handle(process);
+        if PostMessageW(window, WM_CLOSE, 0, 0) == 0 {
+            return Err(io::Error::last_os_error()).context("没能请后台退出");
+        }
+        if WaitForSingleObject(process, 5_000) != 0 {
+            bail!("后台还没退出。请从托盘退出 FuckNet，再试一次。");
+        }
+    }
+    Ok(())
 }
 
 struct Tray {
@@ -104,6 +115,7 @@ struct Tray {
     taskbar_created: u32,
     icon: TrayIcon,
     startup_notice: Cell<Option<(&'static str, &'static str)>>,
+    last_notice: Cell<Option<(&'static str, &'static str)>>,
     icon_failures: Cell<u8>,
     icon_error: Cell<u32>,
 }
@@ -174,15 +186,12 @@ impl Tray {
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
                 data.uFlags = NIF_TIP | NIF_SHOWTIP;
                 Shell_NotifyIconW(NIM_MODIFY, &data);
-                if let Some((title, message)) = self.startup_notice.take() {
-                    self.balloon(hwnd, title, message);
-                }
             }
             true
         }
     }
 
-    fn balloon(&self, hwnd: HWND, title: &str, message: &str) {
+    fn balloon(&self, hwnd: HWND, title: &str, message: &str) -> bool {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -191,19 +200,13 @@ impl Tray {
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
-        // Dismiss the previous bubble before submitting a separate notification.
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
-        for (slot, value) in data.szInfoTitle.iter_mut().zip(wide(title)) {
+        for (slot, value) in data.szInfoTitle.iter_mut().take(63).zip(wide(title)) {
             *slot = value;
         }
-        for (slot, value) in data.szInfo.iter_mut().zip(wide(message)) {
+        for (slot, value) in data.szInfo.iter_mut().take(255).zip(wide(message)) {
             *slot = value;
         }
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
     }
 
     fn refresh_icon(&self, hwnd: HWND) {
@@ -212,6 +215,20 @@ impl Tray {
         }
         if self.notify(hwnd, NIM_MODIFY) || self.notify(hwnd, NIM_ADD) {
             self.icon_failures.set(0);
+            let notice = engine::connection_notice(&self.status());
+            if let Some((title, message)) = notice {
+                self.startup_notice.set(None);
+                if notice != self.last_notice.get() && self.balloon(hwnd, title, message) {
+                    self.last_notice.set(notice);
+                }
+            } else {
+                self.last_notice.set(None);
+                if let Some((title, message)) = self.startup_notice.get()
+                    && self.balloon(hwnd, title, message)
+                {
+                    self.startup_notice.set(None);
+                }
+            }
         } else {
             let failures = self.icon_failures.get() + 1;
             self.icon_failures.set(failures);
@@ -317,9 +334,7 @@ pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<(
         config: paths.config.clone(),
         log: paths.log.clone(),
     };
-    let startup_notice = if options.apply_existing {
-        Some(connection_notice(Config::load(&paths.config)?.enable))
-    } else if show_startup_tip {
+    let startup_notice = if show_startup_tip && !options.apply_existing {
         Some((
             "FuckNet 已启动",
             "右键点击通知区的 FuckNet 图标可查看状态。",
@@ -342,6 +357,7 @@ pub fn serve(paths: Paths, options: Options, show_startup_tip: bool) -> Result<(
             TrayIcon::new()
         },
         startup_notice: Cell::new(startup_notice),
+        last_notice: Cell::new(None),
         icon_failures: Cell::new(0),
         icon_error: Cell::new(0),
     });
@@ -458,20 +474,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         match msg {
             TRAY if matches!(l as u32 & 0xffff, WM_RBUTTONUP | WM_CONTEXTMENU) => tray.menu(hwnd),
             APPLY if !tray.stopping.get() && !tray.trial => {
-                if let Ok(config) = Config::load(&tray.paths.config) {
-                    let enabled = config.enable;
-                    if tray.actions.send(Action::Apply(Box::new(config))).is_ok() {
-                        PostMessageW(hwnd, CONNECTION_NOTICE, usize::from(enabled), 0);
-                        return 1;
-                    }
+                if let Ok(config) = Config::load(&tray.paths.config)
+                    && tray.actions.send(Action::Apply(Box::new(config))).is_ok()
+                {
+                    return 1;
                 }
-            }
-            CONNECTION_NOTICE => {
-                let (title, message) = connection_notice(w != 0);
-                if !tray.notify(hwnd, NIM_MODIFY) {
-                    tray.notify(hwnd, NIM_ADD);
-                }
-                tray.balloon(hwnd, title, message);
             }
             WM_TIMER => tray.refresh_icon(hwnd),
             WM_CLOSE => tray.stop(),

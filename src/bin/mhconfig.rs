@@ -6,7 +6,6 @@ use eframe::egui::{self, Color32, FontData, FontFamily, RichText, Vec2};
 use mentohust::engine;
 use mentohust::{
     config::{Account, Config, Paths},
-    pcap,
     platform::{self, Adapter},
     tray,
 };
@@ -27,6 +26,7 @@ const MUTED: Color32 = Color32::from_rgb(77, 98, 93);
 const CANVAS: Color32 = Color32::from_rgb(243, 247, 245);
 const LINE: Color32 = Color32::from_rgb(211, 224, 217);
 const ERROR: Color32 = Color32::from_rgb(157, 42, 47);
+const GOLDEN_RATIO: f32 = 1.618_034;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -40,6 +40,7 @@ struct App {
     paths: Paths,
     logo: egui::TextureHandle,
     config: Config,
+    saved_accounts: Vec<Account>,
     adapters: Vec<Adapter>,
     page: Page,
     edited_account: usize,
@@ -47,7 +48,9 @@ struct App {
     show_all_adapters: bool,
     status: Option<(bool, String)>,
     npcap: String,
-    job: Option<Receiver<Result<String>>>,
+    #[cfg(windows)]
+    npcap_installed: bool,
+    job: Option<(Receiver<Result<String>>, bool)>,
     log: String,
     follow_log: bool,
     log_refresh: std::time::Instant,
@@ -117,7 +120,11 @@ impl App {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some((false, format!("{error:#}")))),
         };
-        let edited_account = config.active.unwrap_or(0);
+        let edited_account = config
+            .active
+            .filter(|&index| index < config.accounts.len())
+            .unwrap_or(0);
+        let saved_accounts = config.accounts.clone();
         let mut app = Self {
             paths,
             logo: ctx.load_texture(
@@ -126,6 +133,7 @@ impl App {
                 egui::TextureOptions::LINEAR,
             ),
             config,
+            saved_accounts,
             status,
             adapters: vec![],
             page: Page::Accounts,
@@ -133,12 +141,19 @@ impl App {
             reveal: false,
             show_all_adapters: false,
             npcap: String::new(),
+            #[cfg(windows)]
+            npcap_installed: false,
             job: None,
             log: String::new(),
             follow_log: true,
             log_refresh: std::time::Instant::now(),
         };
         app.refresh();
+        #[cfg(windows)]
+        if !app.npcap_installed {
+            app.page = Page::Diagnostics;
+            app.status = Some((false, "还没装 Npcap。先在这里装好，再去登录校园网。".into()));
+        }
         app
     }
 
@@ -147,14 +162,24 @@ impl App {
             Ok(adapters) => self.adapters = adapters,
             Err(error) => self.status = Some((false, format!("{error:#}"))),
         }
-        self.npcap = match pcap::version() {
-            #[cfg(windows)]
+        #[cfg(windows)]
+        let _ = self.refresh_npcap();
+        #[cfg(target_os = "linux")]
+        {
+            self.npcap = mentohust::pcap::version().unwrap_or_else(|error| error.to_string());
+        }
+        self.log = read_log(&self.paths.log).unwrap_or_else(|error| error.to_string());
+    }
+
+    #[cfg(windows)]
+    fn refresh_npcap(&mut self) -> Result<String> {
+        let result = platform::npcap_version();
+        self.npcap_installed = result.is_ok() || platform::uninstaller().is_some();
+        self.npcap = match &result {
             Ok(version) => format!("{version} · {}", platform::npcap_service()),
-            #[cfg(target_os = "linux")]
-            Ok(version) => version,
             Err(error) => error.to_string(),
         };
-        self.log = read_log(&self.paths.log).unwrap_or_else(|error| error.to_string());
+        result
     }
 
     fn report(&mut self, result: Result<String>) {
@@ -164,192 +189,189 @@ impl App {
         });
     }
 
-    fn save_config(&self, connect: bool) -> Result<String> {
-        self.config.validate(connect)?;
-        if connect
-            && self.config.enable
-            && !self.adapters.iter().any(|a| {
-                a.supports_authentication() && a.id.eq_ignore_ascii_case(&self.config.interface_id)
-            })
+    fn connect(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        #[cfg(windows)]
+        if self.config.enable && self.refresh_npcap().is_err() {
+            self.page = Page::Diagnostics;
+            self.status = Some((false, "要连校园网，得先装好 Npcap。装完再回来试试。".into()));
+            return;
+        }
+        self.select_login_adapter();
+        if self.config.enable && !self.has_configured_adapter() {
+            self.page = Page::Network;
+            self.status = Some((false, "先选一下要用的有线网卡或 Wi-Fi。".into()));
+            return;
+        }
+        if self.edited_account < self.config.accounts.len() {
+            self.config.active = Some(self.edited_account);
+        }
+        if let Err(error) = self
+            .config
+            .validate(true)
+            .and_then(|()| self.config.save(&self.paths.config))
         {
-            bail!("请选择本机的有线网卡或 Wi-Fi。");
+            self.report(Err(error));
+            return;
         }
-        self.config.save(&self.paths.config)?;
-        let startup = platform::autostart(&self.paths.folder, self.config.auto_connect);
-        let message = if connect {
-            let running = tray::is_running(&self.paths.folder);
-            tray::apply_or_start(&self.paths.folder, &[]).context("配置已保存，但无法请求连接")?;
-            if running {
-                "已请求应用配置。"
-            } else {
-                "已请求启动。请在右下角通知区或 ^ 菜单查看状态。"
-            }
-        } else {
-            "已保存，当前连接不变。"
-        };
-        if let Err(error) = startup {
-            bail!("{message} 但未能更新登录自启：{error:#}");
-        }
-        Ok(message.into())
-    }
-
-    fn import(&mut self) -> Result<String> {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导入旧版 JSON 或 OpenWrt 配置")
-            .pick_file()
-        else {
-            return Ok("未导入配置。".into());
-        };
-        let (mut config, hint) = Config::import(&path)?;
-        if config.interface_id.is_empty() && !hint.is_empty() {
-            let mut matches = self.adapters.iter().filter(|a| {
-                a.supports_authentication()
-                    && (a.name.eq_ignore_ascii_case(&hint)
-                        || a.description.eq_ignore_ascii_case(&hint))
-            });
-            if let (Some(adapter), None) = (matches.next(), matches.next()) {
-                config.interface_id = adapter.id.clone();
-            }
-        }
-        if !config.client_exe.is_empty() && !self.paths.folder.join(&config.client_exe).is_file() {
-            config.client_exe.clear();
-        }
-        if self.config.accounts.is_empty() {
-            self.config = config;
-        } else {
-            let offset = self.config.accounts.len();
-            let old_accounts = std::mem::take(&mut self.config.accounts);
-            config.accounts.splice(..0, old_accounts);
-            config.active = config.active.map(|i| i + offset).or(self.config.active);
-            self.config = config;
-        }
-        self.edited_account = self.config.active.unwrap_or(0);
-        Ok("已载入旧配置，检查网卡后再保存。".into())
+        self.saved_accounts.clone_from(&self.config.accounts);
+        let folder = self.paths.folder.clone();
+        let auto_connect = self.config.auto_connect;
+        self.start_job("正在保存并提交请求…", false, move || {
+            tray::apply_or_start(&folder, &[]).context("配置存好了，但没能提交给后台")?;
+            platform::autostart(&folder, auto_connect)
+                .context("配置已提交，不过登录自启没能更新")?;
+            Ok("配置存好了。实际连接结果看托盘提示或运行日志。".into())
+        });
     }
 
     fn accounts(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(RichText::new("校园网登录").size(25.0).strong());
-            ui.add_space(3.0);
-            let previous = self.edited_account;
-            if !self.config.accounts.is_empty() {
-                ui.horizontal(|ui| {
-                    let caption = ui.label("账号");
-                    let selected = self
-                        .config
-                        .accounts
-                        .get(previous)
-                        .map(account_name)
-                        .unwrap_or("新账号");
-                    egui::ComboBox::from_id_salt("saved_accounts")
-                        .width((ui.available_width() - 84.0).max(120.0))
-                        .truncate()
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for (index, account) in self.config.accounts.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut self.edited_account,
-                                    index,
-                                    account_name(account),
-                                );
-                            }
-                        })
-                        .response
-                        .labelled_by(caption.id);
-                    if ui.button("新增").clicked() {
-                        self.edited_account = self.config.accounts.len();
-                        self.config.accounts.push(Account::default());
-                    }
-                });
-            }
-            if self.edited_account != previous {
-                self.reveal = false;
-            }
+            ui.label(RichText::new("校园网登录").size(28.0).strong());
+            ui.add_space(10.0);
             let submitted = self.account_editor(ui);
-            ui.add_space(4.0);
+            ui.add_space(12.0);
             let width = ui.available_width();
-            let connect =
-                egui::Button::new(RichText::new("保存并连接").color(Color32::WHITE).strong())
-                    .fill(ACCENT)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(7);
-            if ui.add_sized([width, 36.0], connect).clicked() || submitted {
-                self.select_login_adapter();
-                if self.edited_account < self.config.accounts.len() {
-                    self.config.active = Some(self.edited_account);
-                }
-                self.report(self.save_config(true));
+            let clicked = ui
+                .add_enabled_ui(self.job.is_none(), |ui| {
+                    ui.add_sized([width, 42.0], connect_button()).clicked()
+                })
+                .inner;
+            if clicked || submitted {
+                self.connect();
             }
-
-            ui.horizontal_wrapped(|ui| {
-                #[cfg(target_os = "linux")]
-                if tray::is_running(&self.paths.folder) && ui.button("断开").clicked() {
-                    self.report(tray::stop(&self.paths.folder).map(|()| "已请求断开。".into()));
-                }
-                if ui.button("仅保存").clicked() {
-                    if self.config.active.is_none()
-                        && self.edited_account < self.config.accounts.len()
-                    {
-                        self.config.active = Some(self.edited_account);
-                    }
-                    self.report(self.save_config(false));
-                }
-                if ui.button("导入…").on_hover_text("导入旧配置").clicked() {
-                    let result = self.import();
-                    self.reveal = false;
-                    self.report(result);
-                }
-                if !self.has_configured_adapter() && ui.button("选择网卡").clicked() {
-                    self.page = Page::Network;
-                }
-                if self.edited_account < self.config.accounts.len()
-                    && ui
-                        .add(
-                            egui::Button::new(RichText::new("移除账号").small().color(ERROR))
-                                .frame(false),
-                        )
-                        .clicked()
-                {
-                    let index = self.edited_account;
-                    self.config.accounts.remove(index);
-                    self.config.active =
-                        self.config
-                            .active
-                            .and_then(|active| match active.cmp(&index) {
-                                std::cmp::Ordering::Less => Some(active),
-                                std::cmp::Ordering::Equal => None,
-                                std::cmp::Ordering::Greater => Some(active - 1),
-                            });
-                    self.edited_account = self
-                        .config
-                        .active
-                        .unwrap_or(index.min(self.config.accounts.len().saturating_sub(1)));
-                    self.reveal = false;
-                }
-            });
-            if let Some((success, message)) = &self.status {
-                ui.label(RichText::new(message).small().color(if *success {
-                    MUTED
-                } else {
-                    ERROR
-                }));
-            }
+            self.status_label(ui);
         });
+    }
+
+    fn remove_account(&mut self, index: usize) -> Result<String> {
+        if index < self.saved_accounts.len() {
+            let mut saved = Config::load(&self.paths.config)?;
+            if saved.accounts != self.saved_accounts {
+                bail!("另一个窗口改过账号列表。重新打开登录页再试一下。");
+            }
+            saved.remove_account(index);
+            saved.save(&self.paths.config)?;
+            self.saved_accounts = saved.accounts;
+        }
+        self.config.remove_account(index);
+        if index < self.edited_account {
+            self.edited_account -= 1;
+        } else if index == self.edited_account {
+            self.edited_account = self.config.active.unwrap_or(self.config.accounts.len());
+            self.reveal = false;
+        }
+        Ok("已移除这个账号，当前连接不受影响。".into())
     }
 
     fn account_editor(&mut self, ui: &mut egui::Ui) -> bool {
         let index = self.edited_account;
         let mut draft = Account::default();
-        let account = self.config.accounts.get_mut(index).unwrap_or(&mut draft);
+        let mut choose = None;
+        let mut remove = None;
+        let user = ui.label("用户名");
+        let width = ui.available_width();
         let submitted = ui
             .push_id(index, |ui| {
-                let width = ui.available_width();
-                let user = ui.label("用户名");
-                ui.add_sized(
-                    [width, 32.0],
-                    input(&mut account.username).hint_text("校园网用户名"),
-                )
-                .labelled_by(user.id);
+                ui.horizontal(|ui| {
+                    let account = self.config.accounts.get_mut(index).unwrap_or(&mut draft);
+                    let field_width = width - 38.0 - ui.spacing().item_spacing.x;
+                    ui.add_sized(
+                        [field_width, 38.0],
+                        input(&mut account.username).hint_text("校园网用户名"),
+                    )
+                    .labelled_by(user.id);
+                    let menu = ui
+                        .add_sized([38.0, 38.0], egui::Button::new("").corner_radius(6))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("切换、新增或移除账号");
+                    menu.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "账号菜单")
+                    });
+                    let center = menu.rect.center();
+                    let stroke =
+                        egui::Stroke::new(1.8_f32, ui.style().interact(&menu).fg_stroke.color);
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            center + egui::vec2(-5.0, -2.5),
+                            center + egui::vec2(0.0, 2.5),
+                            center + egui::vec2(5.0, -2.5),
+                        ],
+                        stroke,
+                    ));
+                    egui::Popup::menu(&menu)
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .gap(4.0)
+                        .width((width - 8.0).max(160.0))
+                        .show(|ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (row, account) in self.config.accounts.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            let delete_width = 34.0;
+                                            let label_width = ui.available_width()
+                                                - delete_width
+                                                - ui.spacing().item_spacing.x;
+                                            if ui
+                                                .add_sized(
+                                                    [label_width, 32.0],
+                                                    egui::Button::selectable(
+                                                        row == index,
+                                                        account_name(account),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .clicked()
+                                            {
+                                                choose = Some(row);
+                                            }
+                                            let name = format!("移除 {}", account_name(account));
+                                            let delete = ui
+                                                .add_sized(
+                                                    [delete_width, 32.0],
+                                                    egui::Button::new("").frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(&name);
+                                            delete.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    true,
+                                                    &name,
+                                                )
+                                            });
+                                            let center = delete.rect.center();
+                                            let painter = ui.painter();
+                                            if delete.hovered() || delete.has_focus() {
+                                                painter.circle_filled(
+                                                    center,
+                                                    11.0,
+                                                    Color32::from_rgb(251, 232, 233),
+                                                );
+                                            }
+                                            let stroke = egui::Stroke::new(1.7_f32, ERROR);
+                                            for offset in
+                                                [egui::vec2(4.5, 4.5), egui::vec2(4.5, -4.5)]
+                                            {
+                                                painter.line_segment(
+                                                    [center - offset, center + offset],
+                                                    stroke,
+                                                );
+                                            }
+                                            if delete.clicked() {
+                                                remove = Some(row);
+                                            }
+                                        });
+                                    }
+                                });
+                            if ui.button("＋ 新账号").clicked() {
+                                choose = Some(self.config.accounts.len());
+                            }
+                        });
+                });
                 let password = ui
                     .horizontal(|ui| {
                         let label = ui.label("密码");
@@ -359,16 +381,29 @@ impl App {
                         label
                     })
                     .inner;
-                let password_field = ui
+                let account = self.config.accounts.get_mut(index).unwrap_or(&mut draft);
+                let field = ui
                     .add_sized(
-                        [width, 32.0],
+                        [width, 38.0],
                         input(&mut account.password).password(!self.reveal),
                     )
                     .labelled_by(password.id)
                     .on_hover_text("密码明文保存在便携配置中。");
-                password_field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             })
             .inner;
+        if let Some(row) = remove {
+            if self.job.is_none() {
+                let result = self.remove_account(row);
+                self.report(result);
+            }
+            return false;
+        }
+        if let Some(row) = choose {
+            self.edited_account = row;
+            self.reveal = false;
+            return false;
+        }
         if !draft.username.is_empty() || !draft.password.is_empty() {
             self.edited_account = self.config.accounts.len();
             self.config.accounts.push(draft);
@@ -376,6 +411,15 @@ impl App {
         submitted
     }
 
+    fn status_label(&self, ui: &mut egui::Ui) {
+        if let Some((success, message)) = &self.status {
+            ui.label(
+                RichText::new(message)
+                    .small()
+                    .color(if *success { MUTED } else { ERROR }),
+            );
+        }
+    }
     fn has_configured_adapter(&self) -> bool {
         self.adapters.iter().any(|a| {
             a.supports_authentication() && a.id.eq_ignore_ascii_case(&self.config.interface_id)
@@ -518,15 +562,19 @@ impl App {
             );
         });
     }
-    fn start_job(&mut self, work: impl FnOnce() -> Result<String> + Send + 'static) {
+    fn start_job(
+        &mut self,
+        message: &str,
+        refresh: bool,
+        work: impl FnOnce() -> Result<String> + Send + 'static,
+    ) {
         let (sender, receiver) = mpsc::channel();
-        self.job = Some(receiver);
-        self.status = Some((true, "正在处理…".into()));
+        self.job = Some((receiver, refresh));
+        self.status = Some((true, message.into()));
         std::thread::spawn(move || {
             let _ = sender.send(work());
         });
     }
-
     fn diagnostics(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             section(
@@ -545,7 +593,8 @@ impl App {
             #[cfg(windows)]
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
-                    if ui.button("安装 Npcap").clicked() {
+                    let install_label = if self.npcap_installed { "重新安装 Npcap" } else { "安装 Npcap" };
+                    if ui.button(install_label).clicked() {
                         let path = platform::installer(&self.paths.folder).or_else(|| {
                             rfd::FileDialog::new()
                                 .set_title("选择官方 Npcap 安装器")
@@ -553,28 +602,33 @@ impl App {
                                 .pick_file()
                         });
                         if let Some(path) = path {
-                            self.start_job(move || {
-                                platform::launch(path, true, true)?;
-                                Ok(format!("安装器已结束。{}", pcap::version()?))
+                            let folder = self.paths.folder.clone();
+                            self.start_job("等 Npcap 安装程序完成…", true, move || {
+                                tray::stop_for_driver_change(&folder)?;
+                                if platform::run_npcap_setup(&path, OsStr::new(""))? {
+                                    return Ok("安装程序提示需要重启电脑。重启后再回来登录。".into());
+                                }
+                                platform::npcap_version().context("安装程序已退出，但 Npcap 还不能用")?;
+                                Ok("Npcap 装好了，可以回登录页连校园网了。".into())
                             });
                         }
                     }
-                    if ui.button("卸载 Npcap").clicked() {
-                        if tray::is_running(&self.paths.folder) {
-                            self.report(Err(anyhow::anyhow!(
-                                "请先从托盘退出守护程序，再卸载驱动。"
-                            )));
-                        } else if let Some(path) = platform::uninstaller() {
-                            self.start_job(move || {
-                                platform::launch(path, true, true)?;
-                                if let Ok(version) = pcap::version() {
-                                    bail!("卸载器已结束，但仍检测到 {version}");
+                    if ui.add_enabled(self.npcap_installed, egui::Button::new("卸载 Npcap")).clicked() {
+                        if let Some((path, args)) = platform::uninstaller() {
+                            let folder = self.paths.folder.clone();
+                            self.start_job("等 Npcap 卸载程序完成…", true, move || {
+                                tray::stop_for_driver_change(&folder)?;
+                                if platform::run_npcap_setup(&path, &args)? {
+                                    return Ok("卸载程序提示需要重启电脑，重启后再检查。".into());
                                 }
-                                Ok("卸载器已结束，已检测不到 Npcap。".into())
+                                if platform::npcap_registered() || platform::uninstaller().is_some() {
+                                    bail!("Npcap 还在。可能取消了卸载，也可以重启电脑后再检查。");
+                                }
+                                Ok("Npcap 已卸载。要再连校园网，得先装回来。".into())
                             });
                         } else {
                             self.report(Err(anyhow::anyhow!(
-                                "未找到 Npcap 卸载器，可在 Windows 的已安装应用中检查。"
+                                "没找到卸载程序。可以到 Windows 设置的「已安装的应用」里卸载 Npcap。"
                             )));
                         }
                     }
@@ -634,19 +688,25 @@ impl App {
                     let config = self.config.clone();
                     let folder = self.paths.folder.clone();
                     #[cfg(windows)]
-                    self.start_job(move || engine::probe(&config, &folder));
+                    self.start_job("正在检查网卡…", false, move || {
+                        engine::probe(&config, &folder)
+                    });
                     #[cfg(target_os = "linux")]
-                    self.start_job(move || tray::probe(&folder, &config.interface_id));
+                    self.start_job("正在检查网卡…", false, move || {
+                        tray::probe(&folder, &config.interface_id)
+                    });
                 }
                 if ui
-                    .button("试运行")
+                    .add_enabled(!busy, egui::Button::new("试运行"))
                     .on_hover_text("使用已保存的配置认证一次，完成后发送 Logoff。")
                     .clicked()
                 {
                     let result = tray::apply_or_start(&self.paths.folder, &[OsStr::new("--trial")]);
                     self.report(result.map(|()| "已启动试运行，结果请刷新日志。".into()));
                 }
-                if ui.button("试运行并抓包…").clicked()
+                if ui
+                    .add_enabled(!busy, egui::Button::new("试运行并抓包…"))
+                    .clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("PCAP", &["pcap"])
                         .set_file_name("mentohust.pcap")
@@ -718,11 +778,14 @@ impl eframe::App for App {
             }
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        if let Some(job) = &self.job {
+        if let Some((job, refresh)) = &self.job {
             match job.try_recv() {
                 Ok(result) => {
+                    let refresh = *refresh;
                     self.job = None;
-                    self.refresh();
+                    if refresh {
+                        self.refresh();
+                    }
                     self.report(result);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -774,36 +837,26 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(24, 12)),
                 )
                 .show(ctx, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let connect = egui::Button::new(
-                            RichText::new("保存并连接").color(Color32::WHITE).strong(),
-                        )
-                        .fill(ACCENT)
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(7);
-                        if ui.add_sized([124.0, 38.0], connect).clicked() {
-                            self.report(self.save_config(true));
-                        }
-                        if ui
-                            .add_sized([72.0, 38.0], egui::Button::new("保存"))
-                            .clicked()
-                        {
-                            self.report(self.save_config(false));
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            if let Some((success, message)) = &self.status {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(message).small().color(if *success {
-                                            MUTED
-                                        } else {
-                                            ERROR
-                                        }),
-                                    )
-                                    .wrap(),
-                                );
+                    ui.horizontal(|ui| {
+                        if self.page == Page::Network {
+                            if ui
+                                .add_enabled(self.job.is_none(), connect_button())
+                                .clicked()
+                            {
+                                self.connect();
                             }
-                        });
+                        }
+                        #[cfg(target_os = "linux")]
+                        if self.page == Page::Diagnostics
+                            && tray::is_running(&self.paths.folder)
+                            && ui.button("断开校园网").clicked()
+                        {
+                            self.report(
+                                tray::stop(&self.paths.folder)
+                                    .map(|()| "已请求断开校园网。".into()),
+                            );
+                        }
+                        self.status_label(ui);
                     });
                 });
         }
@@ -823,7 +876,7 @@ impl eframe::App for App {
                 let width = if self.page == Page::Logs {
                     ui.available_width()
                 } else if self.page == Page::Accounts {
-                    ui.available_width().min(390.0)
+                    ui.available_width().min(480.0)
                 } else {
                     ui.available_width().min(840.0)
                 };
@@ -847,7 +900,12 @@ impl eframe::App for App {
                             .show(ui, |ui| {
                                 ui.set_max_width(width);
                                 match self.page {
-                                    Page::Accounts => self.accounts(ui),
+                                    Page::Accounts => {
+                                        ui.add_space(
+                                            ((ui.available_height() - 300.0) * 0.5).max(0.0),
+                                        );
+                                        self.accounts(ui);
+                                    }
                                     Page::Network => self.network(ui),
                                     Page::Diagnostics => self.diagnostics(ui),
                                     Page::Logs => unreachable!(),
@@ -858,6 +916,13 @@ impl eframe::App for App {
             });
     }
 }
+fn connect_button() -> egui::Button<'static> {
+    egui::Button::new(RichText::new("保存并连接").color(Color32::WHITE).strong())
+        .fill(ACCENT)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(7)
+}
+
 fn account_name(account: &Account) -> &str {
     if account.username.trim().is_empty() {
         "新账号"
@@ -923,14 +988,15 @@ fn main() {
     let result = (|| -> Result<()> {
         let paths = Paths::local()?;
         let options = eframe::NativeOptions {
+            centered: true,
             viewport: egui::ViewportBuilder::default()
                 .with_icon(egui::IconData {
                     rgba: ICON.to_vec(),
                     width: 64,
                     height: 64,
                 })
-                .with_inner_size([710.0, 500.0])
-                .with_min_inner_size([650.0, 430.0]),
+                .with_inner_size([690.0, 690.0 / GOLDEN_RATIO])
+                .with_min_inner_size([650.0, 650.0 / GOLDEN_RATIO]),
             ..Default::default()
         };
         eframe::run_native(
