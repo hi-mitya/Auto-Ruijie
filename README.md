@@ -9,14 +9,14 @@ FuckNet 是一个使用 Rust 编写的锐捷校园网认证客户端，打开速
 | Windows 10/11 x64 | `FuckNet-Windows-x64.zip` | Npcap |
 | Linux Mint 22.3 x86_64 | `fucknet_0.1.0_amd64.deb` | 系统 libpcap |
 
-两个平台共享认证状态机和 pcap 接口。Linux 发布包已交叉构建并检查包结构，尚未在 Mint 实机或校园网完成端到端认证验证；建议先用实体有线网卡测试。
+在WINDOWS版本已测试通过，可以正常认证。linux功能暂未测试，可能不稳定。
 
 ## 安装和使用
 
 ### Windows
 
-1. 将 ZIP 解压到普通本地目录。缺少 Npcap 时，登录窗口会自动打开「诊断工具」。点击「安装 Npcap」选择本地安装器，或从 [Npcap 官网](https://npcap.com/) 下载。
-2. 双击 `mhconfig.exe`，填写校园网账号并选择网卡，再点「保存并连接」。`mhcore.exe` 也可直接读取已有配置并在后台运行。
+1. 将 ZIP 解压到普通本地目录。缺少 Npcap 时，登录窗口会自动打开「诊断工具」。点击「安装 Npcap」选择本地安装器，或从 [Npcap 官网](https://npcap.com/) 下载。发布版不包含Npcap安装包**需要自行下载**。
+2. 双击 `FuckNet.exe`，填写校园网账号并选择网卡，再点「保存并连接」。`core.exe` 也可直接读取已有配置并在后台运行。
 3. 从右下角通知区查看状态、重新连接或退出。如果图标被折叠，到 `^` 菜单查找。
 
 ### Linux Mint 22.3
@@ -37,7 +37,7 @@ sudo apt install ./fucknet_0.1.0_amd64.deb
 - 用用户名右边的小三角切换或新增账号；点击账号右边的「×」可移除它。
 - 「保存并连接」会保存设置。若已经连上，且认证设置没变，就不会断开重连。托盘通知显示实际认证结果，也可以到「运行日志」查看详情。
 - 可先在诊断页「检测网卡」，再试运行或抓包。退出会尝试发送 Logoff。配置中的密码为明文，请勿上传个人配置、日志或抓包文件。
-- 如果校园网需要原版客户端代码校验，可在高级设置自行选择官方 `8021x.exe`。FuckNet 只读取该文件，不运行它；此文件不包含在源码或发布包中。
+- 如果校园网需要原版客户端代码校验，可在高级设置自行选择官方 `8021x.exe`。FuckNet 只读取该文件，不运行它。
 
 ## 从源码构建
 
@@ -67,7 +67,7 @@ cargo test --locked --all-features
 
 ## 源码和许可
 
-`src/` 包含认证协议、pcap 封装、平台适配、守护程序和图形界面；`packaging/` 包含 Linux 安装元数据。项目源于 MentoHUST，协议兼容实现参考了 [MentoHUST 的 OpenWrt 移植](https://github.com/KyleRicardo/MentoHUST-OpenWrt-ipk)。许可见 [LICENSE](./LICENSE)。Npcap 和锐捷官方客户端是独立项目，不随此源码仓库分发。
+`src/` 包含认证协议、pcap 封装、平台适配、守护程序和图形界面；`packaging/` 包含 Linux 安装元数据。项目源于 MentoHUST，协议兼容实现参考了 [MentoHUST 的 OpenWrt 移植](https://github.com/KyleRicardo/MentoHUST-OpenWrt-ipk)。许可见 [LICENSE](./LICENSE)。Npcap是独立项目，不随此源码仓库分发。
 
 
 ## 能看到这里你已经超越了99.9%的人了恭喜你
